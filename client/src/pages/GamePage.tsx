@@ -3124,7 +3124,7 @@ function VictoryParticles() {
   );
 }
 
-function GameOverScreen({
+export function GameOverScreen({
   winner,
   mode,
   seatMode,
@@ -3146,6 +3146,24 @@ function GameOverScreen({
   const gameState = useGameStore((s) => s.gameState);
   const players = gameState?.players;
   const [buttonsVisible, setButtonsVisible] = useState(false);
+  // Collapses the results overlay into a banner so the final board, the game
+  // log and the game menu (Help → Export Replay) stay reachable after the game.
+  // The screen stays mounted while collapsed: the draft result reporting below
+  // must run whether or not the player is looking at the board.
+  const [reviewingBoard, setReviewingBoard] = useState(false);
+  const viewBoardButtonRef = useRef<HTMLButtonElement>(null);
+  const showResultsButtonRef = useRef<HTMLButtonElement>(null);
+  const reviewToggledRef = useRef(false);
+  useEffect(() => {
+    // Only after a toggle, never on mount: the button the player pressed has
+    // just unmounted, so hand focus to its counterpart.
+    if (!reviewToggledRef.current) return;
+    (reviewingBoard ? showResultsButtonRef : viewBoardButtonRef).current?.focus();
+  }, [reviewingBoard]);
+  const toggleReviewingBoard = (next: boolean) => {
+    reviewToggledRef.current = true;
+    setReviewingBoard(next);
+  };
 
   // Which seat this client holds is the mode census's answer, never a default:
   // a wire-assigned seat is authoritative only once the wire has delivered it.
@@ -3271,6 +3289,34 @@ function GameOverScreen({
       .endCommanderSession()
       .finally(() => navigate("/draft-pod"));
   };
+
+  if (reviewingBoard) {
+    return (
+      <div
+        role="region"
+        aria-label={t("gamePage.gameOver.reviewBanner")}
+        className="fixed left-1/2 z-50 flex max-w-[calc(100vw-7rem)] -translate-x-1/2 items-center gap-3 rounded-[10px] border border-white/10 bg-slate-950/90 py-1.5 pl-4 pr-1.5 shadow-[0_12px_32px_rgba(0,0,0,0.38)] backdrop-blur-sm"
+        // Same row as the game menu trigger (`GameMenu.tsx`), which stays
+        // reachable beside this banner; the width cap keeps clear of it.
+        style={{ top: "calc(env(safe-area-inset-top) + var(--game-top-overlay-offset, 0px) + 0.75rem)" }}
+      >
+        <span
+          className="text-sm font-black tracking-[0.2em]"
+          style={{ color: titleColor }}
+        >
+          {titleText}
+        </span>
+        <button
+          ref={showResultsButtonRef}
+          type="button"
+          onClick={() => toggleReviewingBoard(false)}
+          className={gameButtonClass({ tone: "neutral", size: "sm" })}
+        >
+          {t("gamePage.gameOver.showResults")}
+        </button>
+      </div>
+    );
+  }
 
   return (
     <div
@@ -3408,6 +3454,18 @@ function GameOverScreen({
                 </button>
               </>
             )}
+            <button
+              ref={viewBoardButtonRef}
+              type="button"
+              onClick={() => toggleReviewingBoard(true)}
+              className={gameButtonClass({
+                tone: "neutral",
+                size: "lg",
+                className: "w-full justify-center sm:w-auto sm:min-w-[12rem]",
+              })}
+            >
+              {t("gamePage.gameOver.viewBoard")}
+            </button>
           </motion.div>
         )}
       </AnimatePresence>
