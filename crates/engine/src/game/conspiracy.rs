@@ -327,8 +327,9 @@ pub fn is_face_down_conspiracy_candidate(obj: &GameObject, player: PlayerId) -> 
 /// names are not turned into chosen names (`chosen_attributes` / `CardNamed`).
 /// The revealed identity is the printed face kept as the reveal snapshot
 /// (`back_face`). A conspiracy already turned face up has nothing left to
-/// disclose, and the CR 800.4a exile removes a departed player's cards from the
-/// command zone, so each card is revealed at most once.
+/// disclose, and the game-end reveal skips players who have left, whose cards
+/// their departure already revealed, so each card is revealed at most once (a
+/// two-player departure moves nothing, CR 104.1).
 pub fn reveal_face_down_conspiracies(
     state: &GameState,
     player: PlayerId,
@@ -356,10 +357,17 @@ pub fn reveal_face_down_conspiracies(
     });
 }
 
-/// CR 702.106e: At the end of each game, all face-down conspiracy cards are
-/// revealed to all players — one reveal per controller, in seat order.
+/// CR 702.106e: at the end of the game every face-down conspiracy card still owed a reveal is
+/// revealed — one reveal per controller still in the game, in seat order. A player who left had
+/// theirs revealed by the departure (CR 702.106e's first sentence); in a two-player game that
+/// departure is the end of the game (CR 104.2a + CR 104.1), so one reveal answers both
+/// sentences.
 pub fn reveal_face_down_conspiracies_at_game_end(state: &GameState, events: &mut Vec<GameEvent>) {
-    for &player in &state.seat_order {
+    for &player in state
+        .seat_order
+        .iter()
+        .filter(|&&player| crate::game::players::is_alive(state, player))
+    {
         reveal_face_down_conspiracies(state, player, events);
     }
 }

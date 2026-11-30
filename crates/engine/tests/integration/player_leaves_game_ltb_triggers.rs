@@ -11,15 +11,19 @@ use engine::game::scenario_db::GameScenarioDbExt;
 use engine::game::triggers::drain_order_triggers_with_identity;
 use engine::game::zones::apply_resolved_zone_change;
 use engine::types::ability::{
-    DelayedTriggerCondition, Effect, QuantityExpr, ResolvedAbility, TargetFilter,
+    DelayedTriggerCondition, DelayedTriggerLifetime, Effect, QuantityExpr, ResolvedAbility,
+    TargetFilter, TriggerDefinition,
 };
 use engine::types::actions::GameAction;
+use engine::types::counter::CounterType;
+use engine::types::events::GameEvent;
 use engine::types::game_state::{DelayedTrigger, ReplacementChoiceKind, WaitingFor, ZoneDeparture};
 use engine::types::identifiers::ObjectId;
 use engine::types::mana::{ManaType, ManaUnit};
 use engine::types::phase::Phase;
 use engine::types::player::PlayerId;
 use engine::types::resolved_commands::{ResolvedRulesCommand, ResolvedZoneChangeCommand};
+use engine::types::triggers::TriggerMode;
 use engine::types::zones::Zone;
 
 use crate::support::shared_card_db;
@@ -270,46 +274,133 @@ fn losing_to_zero_life_triggers_leaves_the_battlefield_but_not_exile_for_owned_p
     assert_departure_triggers(&board);
 }
 
-/// CR 104.3a + CR 104.1: a concession that ends the game puts nothing on the
-/// stack, though the conceding player's creature left the battlefield. Nothing
-/// is collected at all: a one-shot delayed "when it leaves the battlefield"
-/// ability on that creature is still installed afterwards, since collecting it
-/// would have consumed it.
+/// Blood Tyrant's Oracle text, verbatim: "Flying, trample\nAt the beginning of
+/// your upkeep, each player loses 1 life. Put a +1/+1 counter on this creature
+/// for each 1 life lost this way.\nWhenever a player loses the game, put five
+/// +1/+1 counters on this creature."
+const BLOOD_TYRANT: &str = "Blood Tyrant";
+
+/// A one-shot delayed "when a player next loses the game" ability `controller`
+/// controls, with `marker` as its source.
+fn install_delayed_loses_game_gain_life(
+    runner: &mut GameRunner,
+    controller: PlayerId,
+    marker: ObjectId,
+) {
+    install_delayed_gain_life_for(
+        runner,
+        controller,
+        marker,
+        DelayedTriggerCondition::WhenNextEvent {
+            trigger: Box::new(TriggerDefinition::new(TriggerMode::LosesGame)),
+            or_trigger: None,
+            lifetime: DelayedTriggerLifetime::Persistent,
+        },
+    );
+}
+
+/// CR 104.3a + CR 104.2a + CR 104.1: a concession that ends a two-player game
+/// puts nothing on the stack and collects nothing, though the concession itself
+/// is a loss (`PlayerLost`): Blood Tyrant's "Whenever a player loses the game"
+/// never goes on the stack, and a one-shot delayed "when a player loses the
+/// game" ability is still installed afterwards, since collecting it would have
+/// consumed it. The loser's board stays (CR 104.1).
 ///
 /// REVERT-FAILING: without the game-over guard on the concession's collection,
-/// the delayed ability is consumed.
+/// the delayed ability is consumed. The positive control is
+/// `concession_that_continues_the_game_collects_the_loses_the_game_triggers`.
 #[test]
 fn concession_that_ends_the_game_puts_no_trigger_on_the_stack() {
+    let db = shared_card_db().expect("integration card fixture must load");
     let mut scenario = GameScenario::new();
     scenario.at_phase(Phase::PreCombatMain);
-    scenario.add_creature_from_oracle(P0, "Extractor Demon", 5, 5, EXTRACTOR_DEMON_ORACLE);
+    let tyrant = scenario.add_real_card(P0, BLOOD_TYRANT, Zone::Battlefield, db);
     let bear = scenario.add_creature(P1, "P1 Bear", 2, 2).id();
     let marker = scenario
-        .add_creature(P0, "Leaves Marker", 0, 0)
+        .add_creature(P0, "Loss Marker", 0, 0)
         .as_enchantment()
         .id();
     let mut runner = scenario.build();
-    install_delayed_gain_life(
-        &mut runner,
-        marker,
-        DelayedTriggerCondition::WhenLeavesPlay { object_id: bear },
-    );
+    install_delayed_loses_game_gain_life(&mut runner, P0, marker);
 
-    runner
+    let result = runner
         .act(GameAction::Concede { player_id: P1 })
         .expect("P1 concedes");
     assert_eq!(
         runner.state().waiting_for,
         WaitingFor::GameOver { winner: Some(P0) }
     );
-    // Reach guard: the bear left the battlefield with its owner.
-    assert_eq!(zone(&runner, bear), Zone::Exile);
+    // Reach guard: the concession is a loss the triggers would see.
+    assert!(
+        result.events.iter().any(
+            |event| matches!(event, GameEvent::PlayerLost { player_id, .. } if *player_id == P1)
+        ),
+        "reach guard: P1's concession emits PlayerLost, events = {:?}",
+        result.events
+    );
+    assert_eq!(
+        zone(&runner, bear),
+        Zone::Battlefield,
+        "CR 104.1: the finished two-player game moves nothing"
+    );
     assert!(runner.state().stack.is_empty());
     assert!(runner.state().deferred_triggers.is_empty());
     assert_eq!(
         runner.state().delayed_triggers.len(),
         1,
         "CR 104.1: the finished game collects nothing, so the one-shot delayed ability is not consumed"
+    );
+    assert_eq!(
+        runner.state().objects[&tyrant]
+            .counters
+            .get(&CounterType::Plus1Plus1)
+            .copied()
+            .unwrap_or(0),
+        0,
+        "CR 104.1: Blood Tyrant's loses-the-game trigger never resolves"
+    );
+}
+
+/// CR 104.3a + CR 800.4 + CR 603.2: the positive control for
+/// `concession_that_ends_the_game_puts_no_trigger_on_the_stack`. In a game that
+/// goes on, the same concession collects the one-shot delayed "when a player
+/// loses the game" ability (consuming it) and Blood Tyrant's "Whenever a player
+/// loses the game" trigger.
+#[test]
+fn concession_that_continues_the_game_collects_the_loses_the_game_triggers() {
+    let db = shared_card_db().expect("integration card fixture must load");
+    let mut scenario = GameScenario::new_n_player(3, 42);
+    scenario.at_phase(Phase::PreCombatMain);
+    let tyrant = scenario.add_real_card(P0, BLOOD_TYRANT, Zone::Battlefield, db);
+    scenario.add_creature(P1, "P1 Bear", 2, 2);
+    let marker = scenario
+        .add_creature(P0, "Loss Marker", 0, 0)
+        .as_enchantment()
+        .id();
+    let mut runner = scenario.build();
+    install_delayed_loses_game_gain_life(&mut runner, P0, marker);
+
+    runner
+        .act(GameAction::Concede { player_id: P2 })
+        .expect("P2 concedes");
+    drive_trigger_prompts(&mut runner);
+    assert!(
+        matches!(runner.state().waiting_for, WaitingFor::Priority { .. }),
+        "CR 800.4: two players remain, so the game goes on, got {:?}",
+        runner.state().waiting_for
+    );
+    assert!(
+        runner.state().delayed_triggers.is_empty(),
+        "CR 603.7b: the one-shot delayed ability triggered and was consumed"
+    );
+    assert!(
+        runner
+            .state()
+            .stack
+            .iter()
+            .any(|entry| entry.source_id == tyrant),
+        "Blood Tyrant's loses-the-game trigger is on the stack, stack = {:?}",
+        runner.state().stack
     );
 }
 

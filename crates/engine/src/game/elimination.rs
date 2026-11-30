@@ -1,13 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use crate::game::game_object::ObjectIncarnationRefExt;
+use crate::game::game_object::{GameObject, ObjectIncarnationRefExt};
 use crate::types::ability::{Effect, EventOutcomes};
 use crate::types::counter::CounterType;
 use crate::types::events::{GameEvent, LossReason};
 use crate::types::game_state::{
     ActiveSearchDecisionAuthority, CostResume, EventLosses, GameEnd, GameState,
     LeavingGameDeparture, PayCostKind, PendingCast, PendingCostMoveResume,
-    PendingSacrificeCostCompletion, WaitingFor, ZoneDeparture,
+    PendingSacrificeCostCompletion, StackEntry, StackObjectClass, WaitingFor, ZoneDeparture,
 };
 use crate::types::identifiers::ObjectIncarnationRef;
 use crate::types::match_config::MatchPhase;
@@ -162,8 +162,10 @@ fn stage_resolution_optional_sacrifice_decline_for_departing_payer(
 /// Eliminate a player from the game per CR 800.4.
 ///
 /// - Marks the player as eliminated
-/// - Removes their spells from the stack
-/// - Exiles all objects they own (all zones)
+/// - In a multiplayer game (CR 800.1) or Planechase (CR 901.10): removes the
+///   objects they control from the stack and exiles all objects they own (all
+///   zones); a two-player departure ends the game (CR 104.2a) and moves nothing
+///   (CR 104.1)
 /// - Emits `PlayerLost` (with the reason) and `PlayerEliminated`
 /// - For team-based formats (2HG): also eliminates all teammates
 /// - Checks if the game is over (1 or fewer living players/teams remain)
@@ -406,6 +408,127 @@ pub(crate) enum DepartureTriggers {
     CollectedByDeparture,
 }
 
+/// CR 104.5 + CR 800.4: which leave-the-game rules a departure performs in this game.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LeaveGameProcedure {
+    /// CR 800.1 + CR 800.4a + CR 405.6h: a game that began with more than two players runs
+    /// CR 800.4a in full, including at the departure that ends it.
+    Multiplayer,
+    /// CR 901.2 + CR 901.10: a two-player Planechase game — the leaver's owned objects leave,
+    /// and so do the stack objects it controls that are not represented by a card (its
+    /// abilities and spell copies; abilities from phenomena excepted, CR 901.10b); nothing else
+    /// of CR 800.4a applies.
+    TwoPlayerPlanechase,
+    /// CR 104.2a + CR 104.1 + CR 800.4: the departure crowns the opponent and the game ends
+    /// immediately; no rule moves anything.
+    TwoPlayer,
+}
+
+impl LeaveGameProcedure {
+    /// The procedure for every departure from `state`'s game. CR 800.1: a multiplayer game
+    /// is one that "begins with more than two players"; `state.players` holds every seat the
+    /// game began with (a departure only marks a seat eliminated), so its length is that count.
+    fn of(state: &GameState) -> Self {
+        if state.players.len() > 2 {
+            LeaveGameProcedure::Multiplayer
+        } else if state.format_config.format.is_planechase_family() {
+            // CR 901.2 + CR 901.10: Planechase's leave-the-game rule is not limited to
+            // multiplayer games.
+            LeaveGameProcedure::TwoPlayerPlanechase
+        } else {
+            LeaveGameProcedure::TwoPlayer
+        }
+    }
+
+    /// CR 800.4a first step / CR 901.10: whether the objects the leaver owns leave the game.
+    fn owned_objects_leave(self) -> bool {
+        match self {
+            LeaveGameProcedure::Multiplayer | LeaveGameProcedure::TwoPlayerPlanechase => true,
+            LeaveGameProcedure::TwoPlayer => false,
+        }
+    }
+
+    /// CR 800.4a second step: whether the effects giving the leaver control of objects end.
+    /// No Planechase rule imposes it in a two-player game.
+    fn control_effects_end(self) -> bool {
+        match self {
+            LeaveGameProcedure::Multiplayer => true,
+            LeaveGameProcedure::TwoPlayerPlanechase | LeaveGameProcedure::TwoPlayer => false,
+        }
+    }
+
+    /// What the departure takes off the stack.
+    fn stack_departure(self) -> StackDeparture {
+        match self {
+            LeaveGameProcedure::Multiplayer => StackDeparture::ControlledObjects,
+            // The controller stands in for a non-card stack object's owner: the sourceless
+            // abilities of CR 726.2 and CR 901.8 have no source owner, a spell copy's owner is
+            // by CR 707.10 the player under whose control it was put on the stack, and
+            // `preserve_phenomenon_stack_abilities_for_handoff` has already handed the excepted
+            // phenomenon abilities to the new planar controller (CR 901.10b).
+            LeaveGameProcedure::TwoPlayerPlanechase => StackDeparture::ControlledNonCardObjects,
+            LeaveGameProcedure::TwoPlayer => StackDeparture::Nothing,
+        }
+    }
+}
+
+/// What a departure takes off the stack.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StackDeparture {
+    /// CR 800.4a steps 3–4: every stack object the leaver controls leaves; non-card objects
+    /// cease to exist and card-represented ones are exiled.
+    ControlledObjects,
+    /// CR 109.1 + CR 707.10 + CR 113.8 + CR 901.10: every stack object the leaver
+    /// controls that is not represented by a card leaves the game with it — its
+    /// abilities (CR 113.8 gives an ability on the stack a controller, never an
+    /// owner) and its spell copies (CR 707.10: a copy is owned by the player under
+    /// whose control it was put on the stack, and has no card). A card the leaver
+    /// controls but does not own stays, under the leaver's control: no Planechase
+    /// rule imposes CR 800.4a step 2 or step 4.
+    ControlledNonCardObjects,
+    /// CR 104.1: the game is over; nothing leaves the stack.
+    Nothing,
+}
+
+impl StackDeparture {
+    /// Whether this departure takes `entry`, a stack object the leaver controls (the caller
+    /// has already matched `stack::stack_object_controller(state, entry)` to the leaver).
+    fn takes(self, state: &GameState, entry: &StackEntry) -> bool {
+        match self {
+            // CR 800.4a steps 3–4: every stack object the leaver controls.
+            StackDeparture::ControlledObjects => true,
+            // CR 109.1 + CR 707.10 + CR 901.10: only objects not represented by a card.
+            StackDeparture::ControlledNonCardObjects => match entry.kind.class() {
+                // CR 113.8: an ability has a controller and no owner; it leaves with its
+                // controller.
+                StackObjectClass::Ability(_) => true,
+                // CR 707.10: a spell copy has no card and is owned by its controller; a card
+                // spell the leaver controls but does not own stays (no CR 800.4a step 4 in
+                // Planechase). A spell entry with no object row has no card either.
+                StackObjectClass::Spell => !state
+                    .objects
+                    .get(&entry.id)
+                    .is_some_and(GameObject::is_represented_by_a_card),
+                // Not a CR 109.1 object kind and not constructed in production; takes the
+                // multiplayer leg's verdict so the two procedures agree on it.
+                StackObjectClass::CombatDamage => true,
+            },
+            // CR 104.1: the game is over; nothing leaves the stack.
+            StackDeparture::Nothing => false,
+        }
+    }
+}
+
+/// What one player's departure (`do_eliminate`) hands back to the batch that runs it.
+struct PlayerLeft {
+    /// CR 733: the leave node opened for this departure, re-installed around the batch-scoped
+    /// work done on this player's behalf after every departure has run.
+    leave_node: RulesExecutionNodeRef,
+    /// CR 726.4 + CR 603.3: the player who took the initiative as this player left. The
+    /// CR 726.2 venture trigger goes on the stack only once the batch knows the game goes on.
+    initiative_taken_by: Option<PlayerId>,
+}
+
 /// What a departure leaves owed to its caller: the surviving resolution's tail
 /// (CR 117.2e), and, on a route where the caller collects, the look-back
 /// collection of the departure's own triggers.
@@ -495,6 +618,9 @@ pub(crate) fn eliminate_players(
     let mut resume = DepartureResume::Settled;
     let first_event = events.len();
     let first_record = state.zone_changes_this_turn.len();
+    // CR 104.5 + CR 800.4: one authority for which leave-the-game rules every departure in
+    // this batch performs.
+    let procedure = LeaveGameProcedure::of(state);
     // CR 117.2e + CR 117.5: reconciliation may finish and retire an interrupted
     // owner, but cannot discharge the caller's final-part/SBA/trigger boundary.
     // Latch that authority before payment retirement or replacement settlement.
@@ -665,8 +791,16 @@ pub(crate) fn eliminate_players(
     let mut looked_back_observers = (!leaving_set.is_empty())
         .then(|| super::triggers::ImmediatelyBeforeObservers::latch(state));
 
+    // CR 726.4 + CR 603.3: who took the initiative at each departure, under that
+    // departure's leave node; their venture triggers wait for the game-over verdict.
+    let mut initiative_takers: Vec<(RulesExecutionNodeRef, PlayerId)> = Vec::new();
     for &(player, _) in &leaving {
-        leave_nodes.push((player, do_eliminate(state, player, &leaving_set, events)));
+        let left = do_eliminate(state, player, &leaving_set, procedure, events);
+        leave_nodes.push((player, left.leave_node));
+        initiative_takers.extend(
+            left.initiative_taken_by
+                .map(|taker| (left.leave_node, taker)),
+        );
     }
 
     if leaving.is_empty() {
@@ -678,19 +812,35 @@ pub(crate) fn eliminate_players(
     mark_left_game_departures_simultaneous(state, events, first_event, first_record);
     let departure_end = events.len();
 
-    // CR 800.4a: after ALL owned-exiles, end control effects the leaving players
-    // control and exile anything still under a leaver's control. Runs ONCE over
-    // the full `leaving_set` — the retain+sweep scope is what makes a co-leaver's
-    // steal of a survivor's object revert instead of being over-exiled.
-    end_control_effects_for_leaving_players(state, &leaving_set, pre_elimination_monarch, events);
+    // CR 800.4a in a multiplayer game (CR 800.1): after ALL owned-exiles, end
+    // control effects the leaving players control and exile anything still under
+    // a leaver's control. Runs ONCE over the full `leaving_set` — the retain+sweep
+    // scope is what makes a co-leaver's steal of a survivor's object revert
+    // instead of being over-exiled. A two-player departure ends the game
+    // (CR 104.2a) and ends no control effect (CR 104.1); neither does a two-player
+    // Planechase departure (CR 901.10 imposes only the owned-object step).
+    if procedure.control_effects_end() {
+        end_control_effects_for_leaving_players(
+            state,
+            &leaving_set,
+            pre_elimination_monarch,
+            events,
+        );
+    }
 
     // CR 800.4a, third and fourth steps, in the rule's own order: "Then, if that
     // player controlled any objects on the stack not represented by cards, those
     // objects cease to exist. Then, if there are any objects still controlled by
     // that player, those objects are exiled." Both run AFTER the first two steps
     // — the owned-object exiles inside `do_eliminate` and the control-effect end
-    // directly above — which is why this cannot live in `do_eliminate`.
-    remove_stack_objects_controlled_by_leaving_players(state, &leave_nodes, events);
+    // directly above — which is why this cannot live in `do_eliminate`. What
+    // leaves the stack depends on the procedure (`StackDeparture`).
+    remove_stack_objects_controlled_by_leaving_players(
+        state,
+        &leave_nodes,
+        procedure.stack_departure(),
+        events,
+    );
     retire_suppressors_of_controlled_sources_that_left(state, &leaving_set);
 
     // CR 800.4a + CR 101.4: A player that leaves during an APNAP unless poll
@@ -779,6 +929,24 @@ pub(crate) fn eliminate_players(
         WaitingFor::GameOver { winner } => Some(*winner),
         _ => None,
     };
+    debug_assert!(
+        matches!(procedure, LeaveGameProcedure::Multiplayer)
+            || state.match_phase != MatchPhase::InGame
+            || game_over_winner.is_some(),
+        "CR 104.2a + CR 800.4: a departure from a two-player game ends it"
+    );
+
+    // CR 726.2 + CR 603.3 + CR 104.1: the venture goes on the stack only while the
+    // game goes on; CR 800.4d: never for a taker who has since left.
+    if game_over_winner.is_none() {
+        for (leave_node, taker) in initiative_takers {
+            if players::is_alive(state, taker) {
+                let enclosing = state.active_rules_execution_node.replace(leave_node);
+                put_initiative_venture_trigger_on_stack(state, taker, events);
+                state.active_rules_execution_node = enclosing;
+            }
+        }
+    }
 
     // CR 603.2 + CR 603.3b: queue what the departure triggered with whatever else
     // waits to be put on the stack; the pruning below drops any whose controller
@@ -1632,7 +1800,9 @@ pub(crate) fn drain_or_clear_deferred_triggers_after_elimination(
     }
 }
 
-/// CR 800.4a: Exile every object `player` owns, regardless of zone.
+/// CR 800.4a / CR 901.10: Exile every object `player` owns, regardless of zone.
+/// Runs only in a multiplayer game (CR 800.1) or a Planechase game; see
+/// [`LeaveGameProcedure::owned_objects_leave`].
 fn exile_owned_objects_on_player_left_game(
     state: &mut GameState,
     player: PlayerId,
@@ -2000,8 +2170,13 @@ fn abandon_pending_zone_change_member_for_player_left(
     }
 }
 
-/// CR 800.4a (third and fourth steps): remove every stack object a leaving
-/// player still controls, once the first two steps have settled.
+/// CR 800.4a (third and fourth steps) in a multiplayer game (CR 800.1): remove
+/// every stack object a leaving player still controls, once the first two steps
+/// have settled. In a two-player Planechase game only the CR 901.10 non-card leg
+/// runs: the abilities and spell copies the leaver controls leave the game
+/// (CR 109.1 + CR 707.10 + CR 113.8), and a card it controls but does not own
+/// stays. In any other two-player game nothing leaves the stack (CR 104.1); see
+/// [`StackDeparture`].
 ///
 /// ORDER IS THE WHOLE POINT. CR 800.4a is written as four sequential steps and
 /// the engine now maps 1:1 onto them:
@@ -2037,6 +2212,7 @@ fn abandon_pending_zone_change_member_for_player_left(
 fn remove_stack_objects_controlled_by_leaving_players(
     state: &mut GameState,
     leave_nodes: &[(PlayerId, RulesExecutionNodeRef)],
+    stack_departure: StackDeparture,
     events: &mut Vec<GameEvent>,
 ) {
     for (player, leave_node) in leave_nodes.iter().copied() {
@@ -2048,33 +2224,35 @@ fn remove_stack_objects_controlled_by_leaving_players(
         // with the index it occupied at the moment IT was removed, so a replay
         // reproduces both the count and the surviving entries' relative order.
         let mut abandoned_spell_ids = Vec::new();
-        while let Some(idx) = state
-            .stack
-            .iter()
-            .position(|entry| super::stack::stack_object_controller(state, entry) == player)
-        {
+        while let Some(idx) = state.stack.iter().position(|entry| {
+            super::stack::stack_object_controller(state, entry) == player
+                && stack_departure.takes(state, entry)
+        }) {
             let removed = super::stack::remove_nonresolving_stack_entry_at(
                 state,
                 idx,
                 super::lifecycle::DelayedTerminalDisposition::Eliminated,
             )
             .expect("position yielded a live stack index");
-            if matches!(
-                removed.entry.kind,
-                crate::types::game_state::StackEntryKind::Spell { .. }
-            ) {
+            if removed.entry.kind.class() == StackObjectClass::Spell {
                 abandoned_spell_ids.push(removed.entry.id);
             }
         }
+        // CR 104.1: in a two-player game the leaver's announced cast is never
+        // completed; its scaffolding is retired, nothing moves.
         abandon_pending_casts(state, player, &abandoned_spell_ids);
 
-        // CR 800.4a fourth step: a CARD-represented stack object is EXILED, not
-        // merely un-stacked. A leaver-OWNED spell already left in step 1 (which
-        // removed its entry through `remove_from_zone`'s Stack arm), so what
-        // reaches here is the survivor-owned card the leaver was still
-        // controlling. Routed through the same player-left-game authority step 1
-        // uses, so the pending-zone-change retirement and the exempt
-        // `PlayerLeftGame` cause are identical on both legs.
+        // CR 800.4a step 4 (multiplayer) / CR 901.10 + CR 707.10 (two-player
+        // Planechase): a removed spell's object leaves the game through the
+        // player-left-game authority; a copy off the stack then ceases to exist as
+        // an SBA (CR 707.10a + CR 704.5e) if the game goes on. A leaver-OWNED spell
+        // already left in step 1 (which removed its entry through
+        // `remove_from_zone`'s Stack arm), so what reaches here in a multiplayer
+        // game is the survivor-owned card or copy the leaver was still controlling,
+        // and in two-player Planechase a copy the leaver controls. Routed through
+        // the same player-left-game authority step 1 uses, so the
+        // pending-zone-change retirement and the exempt `PlayerLeftGame` cause are
+        // identical on both legs.
         for id in abandoned_spell_ids {
             if state
                 .objects
@@ -2086,11 +2264,16 @@ fn remove_stack_objects_controlled_by_leaving_players(
         }
 
         // CR 800.4a fourth step + CR 608.2n: the instant or sorcery paused
-        // mid-resolution is a card-represented object on the stack too (popped
-        // from `state.stack`, so the sweep above cannot reach it). If the
-        // leaver still controls it, it is exiled.
+        // mid-resolution is an object on the stack too (popped from
+        // `state.stack`, so the sweep above cannot reach it). If the leaver still
+        // controls it and this departure takes it — any such spell in a
+        // multiplayer game, only a copy in two-player Planechase (CR 901.10 +
+        // CR 707.10), nothing in another two-player game — it leaves the game.
         if let Some(resolving_spell) = super::stack::resolving_instant_or_sorcery_on_stack(state)
-            .filter(|entry| super::stack::stack_object_controller(state, entry) == player)
+            .filter(|entry| {
+                super::stack::stack_object_controller(state, entry) == player
+                    && stack_departure.takes(state, entry)
+            })
             .map(|entry| entry.id)
         {
             move_object_for_player_left_game(state, resolving_spell, player, events);
@@ -2133,16 +2316,22 @@ fn remove_stack_objects_controlled_by_leaving_players(
 
 /// Perform the actual elimination of a single player (CR 800.4).
 ///
+/// The objects the player owns leave the game only in a multiplayer game
+/// (CR 800.1 + CR 800.4a) or Planechase (CR 901.10); a two-player departure ends
+/// the game (CR 104.2a) and moves nothing (CR 104.1).
+///
 /// Returns the CR 733 leave node opened for this player's departure, so the
 /// batch-scoped CR 800.4a stack step
 /// (`remove_stack_objects_controlled_by_leaving_players`) can re-install it
-/// around that same player's later, relocated sweep.
+/// around that same player's later, relocated sweep, and who took the
+/// initiative as the player left (CR 726.4).
 fn do_eliminate(
     state: &mut GameState,
     player: PlayerId,
     leaving_set: &HashSet<PlayerId>,
+    procedure: LeaveGameProcedure,
     events: &mut Vec<GameEvent>,
-) -> RulesExecutionNodeRef {
+) -> PlayerLeft {
     let planar_handoff =
         crate::game::planechase::prepare_player_left_game_handoff(state, player, leaving_set);
     // CR 603.10 + CR 800.4a: the post-event authority their objects hold, read
@@ -2503,7 +2692,12 @@ fn do_eliminate(
     // CR 702.106e: first reveal the leaving player's face-down conspiracies to
     // all players, while they are still in the command zone.
     super::conspiracy::reveal_face_down_conspiracies(state, player, events);
-    exile_owned_objects_on_player_left_game(state, player, events);
+    // CR 800.4a / CR 901.10: owned objects leave only in a multiplayer game
+    // (CR 800.1) or a Planechase game; in a two-player game the game ends
+    // (CR 104.2a) and nothing moves (CR 104.1).
+    if procedure.owned_objects_leave() {
+        exile_owned_objects_on_player_left_game(state, player, events);
+    }
     crate::game::planechase::finish_player_left_game_handoff(state, planar_handoff, events);
 
     state.auto_pass.remove(&player);
@@ -2560,6 +2754,7 @@ fn do_eliminate(
     // CR 726.4: If the player who has the initiative leaves the game,
     // the active player takes the initiative. If the active player is
     // also leaving, the next living player in turn order gets it.
+    let mut initiative_taken_by = None;
     if state.initiative == Some(player) {
         let any_alive = state
             .players
@@ -2579,40 +2774,10 @@ fn do_eliminate(
             events.push(GameEvent::InitiativeTaken {
                 player_id: new_holder,
             });
-            // CR 725.2: "Whenever a player takes the initiative, that player ventures
-            // into Undercity." Push as a pending trigger so it goes on the stack.
-            let source_id = crate::game::dungeon::dungeon_sentinel_id(new_holder);
-            let venture_ability = crate::types::ability::ResolvedAbility::new(
-                crate::types::ability::Effect::VentureInto {
-                    dungeon: crate::game::dungeon::DungeonId::Undercity,
-                },
-                vec![],
-                source_id,
-                new_holder,
-            );
-            crate::game::triggers::push_pending_trigger_to_stack(
-                state,
-                crate::game::triggers::PendingTrigger {
-                    source_id,
-                    controller: new_holder,
-                    condition: None,
-                    ability: Box::new(venture_ability),
-                    timestamp: 0,
-                    target_constraints: Vec::new(),
-                    distribute: None,
-                    trigger_event: Some(GameEvent::InitiativeTaken {
-                        player_id: new_holder,
-                    }),
-                    modal: None,
-                    mode_abilities: vec![],
-                    description: Some("Take the initiative — venture into Undercity".to_string()),
-                    may_trigger_origin: None,
-                    subject_match_count: None,
-                    die_result: None,
-                    provenance: None,
-                },
-                events,
-            );
+            // CR 726.2 + CR 603.3: the taker's venture trigger waits for the next
+            // time a player would receive priority; `eliminate_players` puts it on
+            // the stack once it knows the game goes on (CR 104.1).
+            initiative_taken_by = Some(new_holder);
         }
     }
 
@@ -2639,7 +2804,48 @@ fn do_eliminate(
     // The leave node covers this sweep only. Restoring the enclosing scope keeps
     // a later, unrelated command from being attributed to the departure.
     state.active_rules_execution_node = enclosing_node;
-    leave_node
+    PlayerLeft {
+        leave_node,
+        initiative_taken_by,
+    }
+}
+
+/// CR 726.2: "Whenever a player takes the initiative, that player ventures into Undercity."
+fn put_initiative_venture_trigger_on_stack(
+    state: &mut GameState,
+    player: PlayerId,
+    events: &mut Vec<GameEvent>,
+) {
+    let source_id = crate::game::dungeon::dungeon_sentinel_id(player);
+    let venture_ability = crate::types::ability::ResolvedAbility::new(
+        crate::types::ability::Effect::VentureInto {
+            dungeon: crate::game::dungeon::DungeonId::Undercity,
+        },
+        vec![],
+        source_id,
+        player,
+    );
+    crate::game::triggers::push_pending_trigger_to_stack(
+        state,
+        crate::game::triggers::PendingTrigger {
+            source_id,
+            controller: player,
+            condition: None,
+            ability: Box::new(venture_ability),
+            timestamp: 0,
+            target_constraints: Vec::new(),
+            distribute: None,
+            trigger_event: Some(GameEvent::InitiativeTaken { player_id: player }),
+            modal: None,
+            mode_abilities: vec![],
+            description: Some("Take the initiative — venture into Undercity".to_string()),
+            may_trigger_origin: None,
+            subject_match_count: None,
+            die_result: None,
+            provenance: None,
+        },
+        events,
+    );
 }
 
 /// CR 800.4 + CR 104.3a: Installs one already-resolved player departure verbatim.
@@ -2974,7 +3180,13 @@ fn check_game_over(state: &mut GameState, events: &mut Vec<GameEvent>) {
         // check.
         let archenemy_alive =
             if state.format_config.format == crate::types::format::GameFormat::Horde {
-                !super::horde::horde_is_defeated(state)
+                // CR 104.2a: the Horde side is in the game only while a Horde seat is;
+                // a departed Horde seat has left even when its library or creatures
+                // remain (no CR 800.4a sweep in a two-player game, CR 800.1).
+                living
+                    .iter()
+                    .any(|&pid| super::horde::is_horde_seat(state, pid))
+                    && !super::horde::horde_is_defeated(state)
             } else {
                 living.contains(&archenemy)
             };
@@ -5065,9 +5277,12 @@ mod tests {
 
     // --- Elimination cleanup ---
 
+    /// CR 800.1 + CR 800.4a: in a multiplayer game the leaver's spell leaves the
+    /// stack and the game goes on. (In a two-player game nothing moves, CR 104.1;
+    /// see `two_player_departure_keeps_board`.)
     #[test]
     fn elimination_removes_spells_from_stack() {
-        let mut state = setup_two_player();
+        let mut state = setup_three_player();
         let obj_id = create_object(
             &mut state,
             CardId(1),
@@ -5091,6 +5306,11 @@ mod tests {
         eliminate_player(&mut state, PlayerId(0), LossReason::Conceded, &mut events);
 
         assert!(state.stack.is_empty());
+        assert!(
+            !matches!(state.waiting_for, WaitingFor::GameOver { .. }),
+            "two players remain, so the game goes on: {:?}",
+            state.waiting_for
+        );
     }
 
     #[test]
@@ -6203,7 +6423,7 @@ mod tests {
                 player_id: PlayerId(0)
             }
         )));
-        // CR 725.2: Venture into Undercity should be on the stack.
+        // CR 726.2 + CR 603.3: the game goes on, so the venture trigger is on the stack.
         assert!(
             !state.stack.is_empty(),
             "venture trigger should be pushed to stack"
@@ -6247,6 +6467,54 @@ mod tests {
                 winner: Some(PlayerId(1))
             }
         ));
+        // CR 726.2 + CR 603.3 + CR 104.1: the venture trigger waits for the next
+        // time a player would receive priority, which a finished game never reaches.
+        assert!(
+            state.stack.is_empty(),
+            "no venture trigger on a finished game's stack: {:?}",
+            state.stack
+        );
+    }
+
+    /// CR 726.4 + CR 800.4d: when the initiative holder and the next player leave
+    /// together and the game ends, the survivor takes the initiative and no venture
+    /// trigger is put on the finished game's stack (CR 726.2 + CR 603.3 + CR 104.1).
+    #[test]
+    fn initiative_taken_as_a_multiplayer_game_ends_puts_no_venture_on_the_stack() {
+        let mut state = setup_three_player();
+        state.active_player = PlayerId(0);
+        state.initiative = Some(PlayerId(1));
+        let mut events = Vec::new();
+
+        eliminate_players_simultaneously(
+            &mut state,
+            &[PlayerId(1), PlayerId(2)],
+            LossReason::Conceded,
+            &mut events,
+        );
+
+        assert!(
+            matches!(
+                state.waiting_for,
+                WaitingFor::GameOver {
+                    winner: Some(PlayerId(0))
+                }
+            ),
+            "P0 is the last player in the game: {:?}",
+            state.waiting_for
+        );
+        assert_eq!(state.initiative, Some(PlayerId(0)));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            GameEvent::InitiativeTaken {
+                player_id: PlayerId(0)
+            }
+        )));
+        assert!(
+            state.stack.is_empty(),
+            "no venture trigger on a finished game's stack: {:?}",
+            state.stack
+        );
     }
 
     #[test]

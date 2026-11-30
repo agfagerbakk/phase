@@ -390,6 +390,7 @@ mod twilight_prophet_upkeep_drain_1375;
 mod twinflame_paused_copy_referent;
 mod twinned_vision_cast_origin;
 mod two_headed_giant_teammate_priority;
+mod two_player_departure_keeps_board;
 mod type_phrase_union_rows;
 mod typed_graveyard_exile_x_cost;
 mod typed_trigger_compound_counter_anaphor;

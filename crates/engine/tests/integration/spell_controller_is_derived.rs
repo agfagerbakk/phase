@@ -1526,23 +1526,26 @@ fn triggering_spell_controller_and_owner_diverge_for_a_gonti_class_cast() {
 
 #[test]
 fn cr800_4a_thief_leaving_reverts_the_stolen_spell_and_leaves_it_on_the_stack() {
-    let mut state = new_state();
+    // CR 800.1 + CR 800.4a: a multiplayer game (P2 is an uninvolved survivor); a
+    // two-player departure ends the game and moves nothing (CR 104.1).
+    let mut runner = GameScenario::new_n_player(3, 42).build();
+    let state = runner.state_mut();
     let caster = P1; // owner + caster
     let thief = P0;
-    let spell = spell_object(&mut state, caster, "Stolen Spell CR800.4a", 1, Zone::Stack);
-    push_spell_entry(&mut state, spell, caster, None, CastingVariant::Normal);
-    let source = creature_on_battlefield(&mut state, thief, "Threaten Source", 2);
-    install_steal(&mut state, source, thief, spell);
-    evaluate_layers(&mut state);
+    let spell = spell_object(state, caster, "Stolen Spell CR800.4a", 1, Zone::Stack);
+    push_spell_entry(state, spell, caster, None, CastingVariant::Normal);
+    let source = creature_on_battlefield(state, thief, "Threaten Source", 2);
+    install_steal(state, source, thief, spell);
+    evaluate_layers(state);
 
     // REACH GUARD: the steal landed, spell is on the stack.
     let entry = state.stack.back().unwrap().clone();
-    assert_eq!(stack_object_controller(&state, &entry), thief);
+    assert_eq!(stack_object_controller(state, &entry), thief);
     assert_eq!(state.stack.len(), 1);
 
     let mut events = Vec::new();
     eliminate_player(
-        &mut state,
+        state,
         thief,
         engine::types::events::LossReason::Conceded,
         &mut events,
@@ -1556,7 +1559,7 @@ fn cr800_4a_thief_leaving_reverts_the_stolen_spell_and_leaves_it_on_the_stack() 
     );
     let entry_after = state.stack.iter().find(|e| e.id == spell).unwrap().clone();
     assert_eq!(
-        stack_object_controller(&state, &entry_after),
+        stack_object_controller(state, &entry_after),
         caster,
         "the reverted spell's live controller must be the caster once the thief's control effect ends"
     );
@@ -1572,27 +1575,24 @@ fn cr800_4a_thief_leaving_reverts_the_stolen_spell_and_leaves_it_on_the_stack() 
 /// row asserts the CORRECT disposition rather than pinning the prior gap.
 #[test]
 fn cr800_4a_caster_leaving_removes_the_stolen_spell() {
-    let mut state = new_state();
+    // CR 800.1 + CR 800.4a: a multiplayer game (P2 is an uninvolved survivor); a
+    // two-player departure ends the game and moves nothing (CR 104.1).
+    let mut runner = GameScenario::new_n_player(3, 42).build();
+    let state = runner.state_mut();
     let caster = P1; // owner + caster
     let thief = P0;
-    let spell = spell_object(
-        &mut state,
-        caster,
-        "Stolen Spell CR800.4a (b)",
-        1,
-        Zone::Stack,
-    );
-    push_spell_entry(&mut state, spell, caster, None, CastingVariant::Normal);
-    let source = creature_on_battlefield(&mut state, thief, "Threaten Source", 2);
-    install_steal(&mut state, source, thief, spell);
-    evaluate_layers(&mut state);
+    let spell = spell_object(state, caster, "Stolen Spell CR800.4a (b)", 1, Zone::Stack);
+    push_spell_entry(state, spell, caster, None, CastingVariant::Normal);
+    let source = creature_on_battlefield(state, thief, "Threaten Source", 2);
+    install_steal(state, source, thief, spell);
+    evaluate_layers(state);
 
     let entry = state.stack.back().unwrap().clone();
-    assert_eq!(stack_object_controller(&state, &entry), thief);
+    assert_eq!(stack_object_controller(state, &entry), thief);
 
     let mut events = Vec::new();
     eliminate_player(
-        &mut state,
+        state,
         caster,
         engine::types::events::LossReason::Conceded,
         &mut events,
@@ -1624,19 +1624,22 @@ fn cr800_4a_caster_leaving_removes_the_stolen_spell() {
 /// behavior.
 #[test]
 fn cr800_4a_thief_leaving_reverts_a_stolen_permanent_to_its_by_default_controller() {
-    let mut state = new_state();
+    // CR 800.1 + CR 800.4a: a multiplayer game (P2 is an uninvolved survivor); a
+    // two-player departure ends the game and moves nothing (CR 104.1).
+    let mut runner = GameScenario::new_n_player(3, 42).build();
+    let state = runner.state_mut();
     let caster = P1;
     let thief = P0;
-    let permanent = creature_on_battlefield(&mut state, caster, "Stolen Permanent", 1);
+    let permanent = creature_on_battlefield(state, caster, "Stolen Permanent", 1);
     state.objects.get_mut(&permanent).unwrap().base_controller = Some(caster);
-    let source = creature_on_battlefield(&mut state, thief, "Threaten Source", 2);
-    install_steal(&mut state, source, thief, permanent);
-    evaluate_layers(&mut state);
+    let source = creature_on_battlefield(state, thief, "Threaten Source", 2);
+    install_steal(state, source, thief, permanent);
+    evaluate_layers(state);
     assert_eq!(state.objects[&permanent].controller, thief);
 
     let mut events = Vec::new();
     eliminate_player(
-        &mut state,
+        state,
         thief,
         engine::types::events::LossReason::Conceded,
         &mut events,
@@ -1777,19 +1780,22 @@ fn cr800_4a_a_leavers_spell_on_a_survivors_card_is_exiled() {
 /// carry the SAME `cause`.
 #[test]
 fn cr800_4a_simultaneous_leavers_journal_their_own_stack_removals() {
-    let mut state = new_state();
-    let p0_spell = spell_object(&mut state, P0, "P0 Stack Object", 1, Zone::Stack);
-    push_spell_entry(&mut state, p0_spell, P0, None, CastingVariant::Normal);
-    let p1_spell = spell_object(&mut state, P1, "P1 Stack Object", 2, Zone::Stack);
-    push_spell_entry(&mut state, p1_spell, P1, None, CastingVariant::Normal);
-    evaluate_layers(&mut state);
+    // CR 800.1 + CR 800.4a: a multiplayer game (P2 is an uninvolved survivor); a
+    // two-player departure ends the game and moves nothing (CR 104.1).
+    let mut runner = GameScenario::new_n_player(3, 42).build();
+    let state = runner.state_mut();
+    let p0_spell = spell_object(state, P0, "P0 Stack Object", 1, Zone::Stack);
+    push_spell_entry(state, p0_spell, P0, None, CastingVariant::Normal);
+    let p1_spell = spell_object(state, P1, "P1 Stack Object", 2, Zone::Stack);
+    push_spell_entry(state, p1_spell, P1, None, CastingVariant::Normal);
+    evaluate_layers(state);
 
     // REACH GUARD: both entries present before the simultaneous elimination.
     assert_eq!(state.stack.len(), 2);
 
     let mut events = Vec::new();
     engine::game::elimination::eliminate_players_simultaneously(
-        &mut state,
+        state,
         &[P0, P1],
         engine::types::events::LossReason::Conceded,
         &mut events,

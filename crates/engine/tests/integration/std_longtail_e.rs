@@ -2091,33 +2091,24 @@ fn commander_return_event_matcher(commander: ObjectId) -> TriggerDefinition {
         .valid_card(TargetFilter::SpecificObject { id: commander })
 }
 
-/// CR 104.2a + CR 603.3b + CR 704.5a + CR 800.4a: a player-loss SBA that ends
-/// the game can emit zone changes while the losing player's objects leave the
-/// game. Once elimination has terminalized the game and cleared trigger
-/// scaffolding, the outer priority pipeline must not collect those events into a
-/// new deferred batch.
+/// CR 104.2a + CR 603.3b + CR 704.5a + CR 104.1: a player-loss SBA that ends
+/// the game emits the loss (`PlayerLost`), which Blood Tyrant's "Whenever a
+/// player loses the game, put five +1/+1 counters on this creature." observes.
+/// Once elimination has terminalized the game and cleared trigger scaffolding,
+/// the outer priority pipeline must not collect those events into a new
+/// deferred batch. The finished two-player game moves nothing (CR 104.1).
 #[test]
 fn sba_game_over_does_not_repopulate_terminal_trigger_scaffolding() {
+    use engine::game::scenario_db::GameScenarioDbExt;
+
+    let db = crate::support::shared_card_db().expect("integration card fixture must load");
     let mut scenario = GameScenario::new();
     scenario.at_phase(Phase::PreCombatMain);
-    let observer = scenario
-        .add_creature(P0, "Surviving exile observer", 2, 2)
-        .with_trigger_definition(
-            TriggerDefinition::new(TriggerMode::ChangesZone)
-                .origin(Zone::Battlefield)
-                .destination(Zone::Exile)
-                .valid_card(TargetFilter::Typed(
-                    engine::types::ability::TypedFilter::creature(),
-                ))
-                .execute(AbilityDefinition::new(
-                    AbilityKind::Spell,
-                    Effect::Draw {
-                        count: QuantityExpr::Fixed { value: 1 },
-                        target: TargetFilter::Controller,
-                    },
-                )),
-        )
-        .id();
+    // Blood Tyrant, verbatim Oracle text: "Flying, trample\nAt the beginning of
+    // your upkeep, each player loses 1 life. Put a +1/+1 counter on this creature
+    // for each 1 life lost this way.\nWhenever a player loses the game, put five
+    // +1/+1 counters on this creature."
+    let tyrant = scenario.add_real_card(P0, "Blood Tyrant", Zone::Battlefield, db);
     let departing = scenario.add_creature(P1, "Departing creature", 2, 2).id();
     let mut runner = scenario.build();
     runner.state_mut().players[P1.0 as usize].life = 0;
@@ -2130,20 +2121,20 @@ fn sba_game_over_does_not_repopulate_terminal_trigger_scaffolding() {
         runner.state().waiting_for,
         WaitingFor::GameOver { winner: Some(P0) }
     ));
-    assert_eq!(runner.state().objects[&observer].zone, Zone::Battlefield);
+    assert_eq!(runner.state().objects[&tyrant].zone, Zone::Battlefield);
     assert!(
         result.events.iter().any(|event| {
             matches!(
                 event,
-                GameEvent::ZoneChanged {
-                    object_id,
-                    from: Some(Zone::Battlefield),
-                    to: Zone::Exile,
-                    ..
-                } if *object_id == departing
+                GameEvent::PlayerLost { player_id, .. } if *player_id == P1
             )
         }),
-        "reach guard: player elimination must emit the observed battlefield-to-exile event"
+        "reach guard: the player-loss SBA must emit the loss Blood Tyrant observes"
+    );
+    assert_eq!(
+        runner.state().objects[&departing].zone,
+        Zone::Battlefield,
+        "CR 104.1: the finished two-player game moves nothing"
     );
     assert!(
         runner.state().deferred_triggers.is_empty(),
@@ -2152,6 +2143,15 @@ fn sba_game_over_does_not_repopulate_terminal_trigger_scaffolding() {
     assert!(runner.state().pending_trigger_order.is_none());
     assert!(runner.state().pending_trigger.is_none());
     assert!(runner.state().stack.is_empty());
+    assert_eq!(
+        runner.state().objects[&tyrant]
+            .counters
+            .get(&CounterType::Plus1Plus1)
+            .copied()
+            .unwrap_or(0),
+        0,
+        "CR 104.1: Blood Tyrant's loses-the-game trigger never resolves"
+    );
 }
 
 /// An SBA batch that opens the commander-zone return choice must collect both

@@ -4,8 +4,9 @@
 //! `run_post_action_pipeline` calls `check_exile_returns` after its CR 704.3
 //! SBA loop. That routine reads the whole action's `ZoneChanged` batch, so a
 //! battlefield departure sitting in the batch makes it move the linked exiled
-//! card back through the zone-change pipeline — including the departure that is
-//! part of ENDING the game.
+//! card back through the zone-change pipeline — including the CR 800.4a sweep of
+//! a multiplayer game's final departure (CR 800.1 + CR 405.6h), which is part of
+//! ENDING the game. (A two-player departure moves nothing, CR 104.1.)
 //!
 //! The guard reads `GameState::game_end`, this branch's single terminal-result
 //! writer (`elimination::end_game`), rather than `WaitingFor::GameOver`: a
@@ -24,17 +25,23 @@ use engine::types::actions::GameAction;
 use engine::types::events::GameEvent;
 use engine::types::game_state::WaitingFor;
 use engine::types::phase::Phase;
+use engine::types::player::PlayerId;
 use engine::types::zones::Zone;
 
 const WHITE_AURACITE: &str = "When this artifact enters, exile target nonland permanent an opponent controls until this artifact leaves the battlefield.\n{T}: Add {W}.";
 const FLAME_RIFT: &str = "Flame Rift deals 4 damage to each player.";
 
-/// CR 104.1 + CR 800.4a: the CR 800.4a sweep that ends the game must not then
-/// hand its own `ZoneChanged` batch back to the exile-return pass.
+/// The uninvolved third seat that makes these multiplayer games (CR 800.1).
+const P2: PlayerId = PlayerId(2);
+
+/// CR 104.1 + CR 800.4a: the CR 800.4a sweep of a multiplayer game's final
+/// departure (CR 800.1 + CR 405.6h) must not then hand its own `ZoneChanged`
+/// batch back to the exile-return pass.
 ///
-/// Flame Rift is exactly lethal for its caster, so the next SBA check loses P0
-/// (CR 704.5a) and P1 wins (CR 104.2a). Eliminating P0 first sweeps every
-/// object P0 owns off the battlefield (CR 800.4a) — White Auracite among them —
+/// Flame Rift is exactly lethal for its caster and for P2, so the next SBA check
+/// loses P0 and P2 together (CR 704.5a) and P1 wins (CR 104.2a). Eliminating P0
+/// first sweeps every object P0 owns off the battlefield (CR 800.4a) — White
+/// Auracite among them —
 /// and only after that does `check_game_over` record the result and emit the
 /// one `GameOver` event. White Auracite's battlefield departure is therefore in
 /// the batch, ahead of `GameOver`, when the pipeline reaches the exile-return
@@ -44,12 +51,13 @@ const FLAME_RIFT: &str = "Flame Rift deals 4 damage to each player.";
 /// creature is put back onto the battlefield of a finished game.
 #[test]
 fn terminal_result_runs_no_exile_return_after_the_game_ending_sweep() {
-    let mut scenario = GameScenario::new();
+    let mut scenario = GameScenario::new_n_player(3, 42);
     scenario.at_phase(Phase::PreCombatMain);
-    // CR 704.5a: exactly lethal for the caster only, so the result is a win for
-    // P1 and P1's own exiled card is never swept by CR 800.4a.
+    // CR 704.5a: exactly lethal for the caster and P2 only, so the result is a
+    // win for P1 and P1's own exiled card is never swept by CR 800.4a.
     scenario.with_life(P0, 4);
     scenario.with_life(P1, 20);
+    scenario.with_life(P2, 4);
 
     let auracite = {
         let mut auracite = scenario.add_creature_to_hand(P0, "White Auracite", 0, 0);
@@ -65,7 +73,7 @@ fn terminal_result_runs_no_exile_return_after_the_game_ending_sweep() {
 
     // Setup, through the cast pipeline: White Auracite's ETB exiles the
     // opponent's creature and installs the `UntilSourceLeaves` link whose
-    // return the game-ending departure would otherwise owe (CR 610.3).
+    // return the multiplayer game-ending departure would otherwise owe (CR 610.3).
     runner.cast(auracite).target_object(exiled).resolve();
     assert_eq!(
         runner.state().objects[&exiled].zone,
@@ -166,8 +174,9 @@ const OPT: &str = "Scry 1.\nDraw a card.";
 /// wait is a CR 616.1 replacement-order prompt.
 ///
 /// P1's Laboratory Maniac replaces Opt's draw with "you win the game"
-/// (CR 614.6 + CR 104.2b), which eliminates P0 mid-resolution (CR 104.3e).
-/// CR 800.4a exiles everything P0 still controlled — White Auracite, whose
+/// (CR 614.6 + CR 104.2b), which eliminates P0 and P2 mid-resolution
+/// (CR 104.3e). As the multiplayer game's final departure (CR 800.1 +
+/// CR 405.6h), CR 800.4a exiles everything P0 still controlled — White Auracite, whose
 /// `UntilSourceLeaves` link is still owed to P1's exiled creature — and only
 /// then does the result get recorded. Resolution then continues: CR 608.2n
 /// puts Opt into P1's graveyard, P1's two Rest in Peace both want to
@@ -180,7 +189,7 @@ const OPT: &str = "Scry 1.\nDraw a card.";
 /// exiled creature is put back onto the battlefield of a finished game.
 #[test]
 fn terminal_result_runs_no_exile_return_while_a_replacement_prompt_owns_the_wait() {
-    let mut scenario = GameScenario::new();
+    let mut scenario = GameScenario::new_n_player(3, 42);
     scenario.at_phase(Phase::PreCombatMain);
 
     let auracite = {
@@ -209,7 +218,7 @@ fn terminal_result_runs_no_exile_return_while_a_replacement_prompt_owns_the_wait
     );
 
     // Setup, through the cast pipeline: the `UntilSourceLeaves` link whose
-    // return the game-ending sweep would otherwise owe (CR 610.3).
+    // return the multiplayer game-ending sweep would otherwise owe (CR 610.3).
     runner.cast(auracite).target_object(exiled).resolve();
     assert_eq!(
         runner.state().objects[&exiled].zone,

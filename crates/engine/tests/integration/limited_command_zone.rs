@@ -1243,6 +1243,12 @@ fn conceding_current_companion_chooser_resumes_the_walk_before_agendas() {
 /// face-down conspiracy to all players, once, without turning it face up: the
 /// secret name is not published as a chosen name, and an already face-up
 /// conspiracy is not part of the reveal.
+///
+/// A two-player departure ends the game (CR 104.2a) and nothing moves
+/// (CR 104.1), so the revealed agenda stays face down in the command zone
+/// (CR 701.20a: a reveal does not turn a card face up). The multiplayer
+/// exile-after-reveal is pinned by
+/// `conceding_named_agenda_keeps_secret_names_off_every_other_wire`.
 #[test]
 fn departing_player_reveals_face_down_conspiracies_after_pregame() {
     let mut state = priority_state();
@@ -1283,14 +1289,27 @@ fn departing_player_reveals_face_down_conspiracies_after_pregame() {
         "the departure reveal is not the turn-face-up special action"
     );
     assert!(
-        !state.command_zone.contains(&brago_id),
-        "CR 800.4a: the conspiracy leaves the game after it is revealed"
+        matches!(state.waiting_for, WaitingFor::GameOver { winner: Some(P1) }),
+        "CR 104.2a: the departure ends the two-player game, got {:?}",
+        state.waiting_for
+    );
+    assert!(
+        state.command_zone.contains(&brago_id),
+        "CR 104.1: the finished two-player game moves nothing, so the revealed agenda \
+         stays in the command zone"
+    );
+    assert!(
+        state.objects[&brago_id].face_down,
+        "CR 701.20a: the reveal does not turn the agenda face up"
     );
 }
 
 /// CR 702.106e: when the game ends, every face-down conspiracy still in the
-/// command zone is revealed to all players. The departing player's card is
-/// revealed by the departure and not again at the game end.
+/// command zone is revealed to all players. A departed player's agenda is
+/// revealed by its departure and skipped at the game end (CR 702.106e), so
+/// each card is revealed exactly once: P0's at the departure, then P1's at the
+/// game end. The finished two-player game moves nothing (CR 104.1), so P0's
+/// agenda is still face down in the command zone.
 #[test]
 fn game_end_reveals_every_remaining_face_down_conspiracy_once() {
     let mut state = priority_state();
@@ -1341,6 +1360,14 @@ fn game_end_reveals_every_remaining_face_down_conspiracy_once() {
     assert!(
         state.objects[&p1_brago].face_down,
         "the game-end reveal does not turn the conspiracy face up"
+    );
+    assert!(
+        state.command_zone.contains(&p0_brago),
+        "CR 104.1: the departed player's agenda is not moved by the finished game"
+    );
+    assert!(
+        state.objects[&p0_brago].face_down,
+        "CR 701.20a: the departure reveal does not turn the agenda face up"
     );
 }
 
@@ -1554,10 +1581,33 @@ fn game_end_reveal_hides_an_unanswered_double_agenda_count() {
 /// object in exile. The reveal is not the turn-face-up action (CR 702.106c),
 /// so its secret names stay private even on that retained-object projection,
 /// which does not pass through the command-zone face-down leaf.
+///
+/// A three-seat game (CR 800.1), so the departure runs CR 800.4a and the game
+/// goes on; a two-player departure ends the game and moves nothing (CR 104.1).
 #[test]
 fn conceding_named_agenda_keeps_secret_names_off_every_other_wire() {
-    let mut state = priority_state();
-    load_limited_decks(&mut state, vec![], vec![summoners_bond_face()]);
+    let mut state = GameState::new(FormatConfig::limited_with_command_zone(), 3, 7);
+    state.turn_number = 1;
+    state.active_player = P0;
+    state.priority_player = P0;
+    state.phase = Phase::PreCombatMain;
+    state.waiting_for = WaitingFor::Priority { player: P0 };
+    state.all_card_names = known_card_names();
+    let seat = |cards: Vec<CardFace>| PlayerDeckPayload {
+        main_deck: forty_card_main(),
+        commander: cards
+            .into_iter()
+            .map(|card| DeckEntry { card, count: 1 })
+            .collect(),
+        ..Default::default()
+    };
+    let payload = DeckPayload {
+        player: seat(vec![]),
+        opponent: seat(vec![summoners_bond_face()]),
+        ai_decks: vec![seat(vec![])],
+        ..Default::default()
+    };
+    load_deck_into_state(&mut state, &payload);
     let bond_id = owned_command_zone_ids(&state, P1)[0];
     record_secret_agenda_choices(
         &mut state,
@@ -1569,10 +1619,11 @@ fn conceding_named_agenda_keeps_secret_names_off_every_other_wire() {
 
     apply(&mut state, P1, GameAction::Concede { player_id: P1 }).expect("P1 concedes");
 
-    assert!(matches!(
-        state.waiting_for,
-        WaitingFor::GameOver { winner: Some(P0) }
-    ));
+    assert!(
+        matches!(state.waiting_for, WaitingFor::Priority { .. }),
+        "CR 800.4: the multiplayer game goes on after P1 leaves, got {:?}",
+        state.waiting_for
+    );
     assert!(
         !state.command_zone.contains(&bond_id),
         "CR 800.4a: the departing player's agenda leaves the command zone"
